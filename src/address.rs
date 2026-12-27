@@ -49,6 +49,26 @@ impl Lines {
 }
 
 impl<'a> Address<'a> {
+    pub(super) fn continuation(&self, ranges: &[Range<usize>], cut: usize, count: usize) -> String {
+        let selectors = ranges
+            .iter()
+            .filter(|r| r.end > cut)
+            .map(|r| {
+                let start = cut.max(r.start) + 1;
+                if r.end == count {
+                    format!("{start}-")
+                } else if start == r.end {
+                    start.to_string()
+                } else {
+                    format!("{start}-{}", r.end)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        let suffix = if self.raw { ":raw" } else { "" };
+        format!("Continue: {}:{selectors}{suffix}", self.source)
+    }
+
     pub(super) fn archive(&self) -> Option<(&'a str, &'a str)> {
         self.source
             .split_once("!/")
@@ -63,7 +83,7 @@ impl<'a> Address<'a> {
     pub(super) fn members(member: &str) -> Result<Vec<PathBuf>> {
         let mut members = Vec::new();
         for part in member.split("!/") {
-            members.push(if part.is_empty() { PathBuf::new() } else { local(part)?.into() });
+            members.push(if part.is_empty() { PathBuf::new() } else { decode(part)? });
         }
         if Self::is_archive(member) {
             members.push(PathBuf::new());
@@ -99,7 +119,7 @@ impl<'a> Address<'a> {
     }
 }
 
-pub(super) fn byte_range(path: &str) -> Result<Option<(String, Range<u64>)>> {
+pub(super) fn byte_range(path: &str) -> Result<Option<(PathBuf, Range<u64>)>> {
     let Some((source, selector)) = path.split_once(":@") else { return Ok(None) };
     if source.contains([':', '?'])
         || source.contains("!/")
@@ -114,11 +134,22 @@ pub(super) fn byte_range(path: &str) -> Result<Option<(String, Range<u64>)>> {
     Ok(Some((local(source)?, start..end)))
 }
 
-pub(super) fn local(path: &str) -> Result<String> {
+pub(super) fn local(path: &str) -> Result<PathBuf> {
+    let decoded = decode(path)?;
+    if let Ok(rest) = decoded.strip_prefix("~") {
+        return Ok(std::env::home_dir().context("No home directory")?.join(rest));
+    }
+    Ok(decoded)
+}
+
+fn decode(path: &str) -> Result<PathBuf> {
     let parsed = Address::parse(path)?;
     ensure!(
-        parsed.source == path && !path.contains("://") && !path.contains("!/"),
+        parsed.source == path
+            && !path.starts_with(":/")
+            && !path.contains("://")
+            && !path.contains("!/"),
         "Expected local path without selectors: {path}"
     );
-    Ok(path.replace("%3A", ":").replace("%3F", "?").replace("%21", "!").replace("%25", "%"))
+    Ok(path.replace("%3A", ":").replace("%3F", "?").replace("%21", "!").replace("%25", "%").into())
 }

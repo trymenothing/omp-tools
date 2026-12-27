@@ -49,6 +49,7 @@ pending = {}
 sequence = itertools.count()
 lock = threading.Lock()
 MAX_OUTPUT = 32 * 1024 * 1024
+SCALARS = (str, int, float, bool, bytes, complex, type(None))
 
 
 class History(Mapping):
@@ -154,10 +155,8 @@ def edit(patch):
     request("edit", patch)
 
 
-def web(query, focus=None):
-    reply = request("web", query, extra=focus)
-    hits = reply["value"]
-    return hits if focus is None else (hits, reply["summary"])
+def web(query):
+    return request("web", query)["value"]
 
 
 def arguments(command):
@@ -378,23 +377,23 @@ def share(name, *, push=()):
     if isinstance(push, str):
         raise TypeError("push must be a list of peer names")
     value = namespace[name]
-    check_data(value, set())
+    check_data((value,), set())
     request("share", name, data=encode(value), push=list(push))
 
 
-def check_data(value, seen):
-    if type(value) in (str, bytes, int, float, complex, bool, type(None)) or id(value) in seen:
-        return
-    seen.add(id(value))
-    if type(value) is dict:
-        for k, v in value.items():
-            check_data(k, seen)
-            check_data(v, seen)
-    elif type(value) in (list, tuple, set, frozenset):
-        for v in value:
-            check_data(v, seen)
-    else:
-        raise TypeError(f"Cannot share {type(value).__name__}")
+def check_data(values, seen):
+    for value in values:
+        kind = type(value)
+        if kind in SCALARS or id(value) in seen:
+            continue
+        seen.add(id(value))
+        if kind is dict:
+            check_data(value.keys(), seen)
+            check_data(value.values(), seen)
+        elif kind in (list, tuple, set, frozenset):
+            check_data(value, seen)
+        else:
+            raise TypeError(f"Cannot share {kind.__name__}")
 
 
 def snapshot():
@@ -424,7 +423,7 @@ def snapshot():
                 return "runner", options
         if id(value) not in checked:
             seen = set()
-            check_data(value, seen)
+            check_data((value,), seen)
             checked.update(seen)
         return "data", value
 

@@ -3,26 +3,15 @@ set -eu
 
 path=$(realpath -- "$0")
 root=${path%/bin/omp}
-stock=/usr/local/bin/omp
-bin=$HOME/.local/lib/omp-mini/omp
-profile=${0##*/}
+bin=${OMP_BIN:-/usr/local/bin/omp}
+case "${1-}" in
+    update|config|--help|-h|--version|-v) exec "$bin" "$@" ;;
+    render-system) exec "$bin" "$@" --no-rules --no-skills ;;
+esac
 
-if [ "$profile" = tryomp ]; then
-    if [ ! -x "$root/target/debug/omp-tools" ]; then
-        echo "Build omp-tools in $root first (cargo build --locked)." >&2
-        exit 1
-    fi
-    set -- --config "$root/extension/config.yml" -e "$root/extension/index.ts" "$@"
-fi
-if [ ! -x "$bin" ] || [ "$stock" -nt "$bin" ] || [ "${1-}" = update ]; then
-    bin=$stock
-fi
-if [ "${1-}" = render-system ]; then
-    exec "$bin" "$@" --no-rules --no-skills
-fi
-
-interactive=no
-[ ! -t 0 ] || interactive=yes
+tools=read,edit,eval,web,todo,task,wait,ipc
+ask=
+[ ! -t 0 ] || ask=,ask
 cwd=$PWD
 next_cwd=
 for arg in "$@"; do
@@ -34,31 +23,30 @@ for arg in "$@"; do
     case "$arg" in
         --cwd) next_cwd=1 ;;
         --cwd=*) cwd=${arg#--cwd=} ;;
-        --tools|--tools=*|--no-tools) exec "$bin" --no-rules --no-skills "$@" ;;
-        -p|--print|--mode|--mode=*) interactive=no ;;
+        --no-tools) exec "$bin" --no-rules --no-skills "$@" ;;
+        --tools|--tools=*) tools= ;;
+        -p|--print|--mode|--mode=*) ask= ;;
         --) break ;;
     esac
 done
 
-case "$profile:$interactive" in
-    tryomp:yes) tools=read,edit,eval,web,ask,todo,task,wait,ipc ;;
-    tryomp:no)  tools=read,edit,eval,web,todo,task,wait,ipc ;;
-    omp:yes)
-        tools=bash,ask,web_search,read,edit
-        if [ "$bin" != "$stock" ]; then
-            set -- --config "$root/mini/lean.yml" -e "$root/mini/lean.ts" -e "$root/mini/echo.ts" "$@"
-        fi ;;
-    *) tools=bash,web_search ;;
-esac
-
-if [ -n "${OMP_PVE_ROOT-}" ]; then
-    case "$(realpath -- "$cwd" 2>/dev/null)/" in
-        "$OMP_PVE_ROOT"/*)
-            set -- -e "$OMP_PVE_ROOT/.omp/extensions/pve.ts" "$@"
-            tools=$tools,pve ;;
-    esac
+if [ ! -x "$root/target/release/omp-tools" ]; then
+    echo "Build omp-tools in $root first (cargo build --release --locked)." >&2
+    exit 1
 fi
-if [ "$tools" = bash,web_search ]; then
-    exec "$bin" --no-rules --no-skills --no-tools "--tools=$tools" "$@"
+if [ -n "$tools" ]; then
+    if [ -n "${OMP_PVE_ROOT-}" ]; then
+        case "$(realpath -- "$cwd" 2>/dev/null)/" in
+            "$OMP_PVE_ROOT"/*)
+                set -- -e "$OMP_PVE_ROOT/.omp/extensions/pve.ts" "$@"
+                tools=$tools,pve ;;
+        esac
+    fi
+    set -- "--tools=$tools$ask" "$@"
 fi
-exec "$bin" --no-rules --no-skills --no-lsp --no-extensions --only-mcp= "--tools=$tools" "$@"
+config=${XDG_CONFIG_HOME:-$HOME/.config}/omp-tools/config.yml
+if [ -f "$config" ]; then
+    set -- --config "$config" "$@"
+fi
+exec "$bin" --no-rules --no-skills --no-lsp --no-extensions --only-mcp= \
+    --config "$root/extension/config.yml" -e "$root/extension/index.ts" "$@"

@@ -1,5 +1,4 @@
 import type { ExtensionContext } from "@oh-my-pi/pi-coding-agent";
-import { outsideCode } from "./engine";
 
 type Dialog = NonNullable<ExtensionContext["ui"]["formDialog"]>;
 type Result = NonNullable<Awaited<ReturnType<Dialog>>>;
@@ -52,15 +51,18 @@ export function parse(id: number, text: string): Form {
         blocks.push(field);
         return field;
     }
-    const lines = text.split(/\r?\n/);
-    const plain = outsideCode(lines);
-    lines.forEach((line, i) => {
-        const parts = plain[i] ? options(line) : [];
+    let fence: RegExp | undefined;
+    for (const line of text.split(/\r?\n/)) {
+        const marker = /^ {0,3}(`{3,}|~{3,})/.exec(line)?.[1];
+        const plain = !fence && !marker && !/^(?: {4}|\t)/.test(line);
+        if (fence?.test(line)) fence = undefined;
+        else if (!fence && marker) fence = new RegExp(`^ {0,3}${marker[0]}{${marker.length},}\\s*$`);
+        const parts = plain ? options(line) : [];
         if (!parts.length) {
             active = undefined;
-            caption = plain[i] ? line.replace(/^\\(?=\(x?\)|\[x?\]|___)/, "") : line;
+            caption = plain ? line.replace(/^\\(?=\(x?\)|\[x?\]|___)/, "") : line;
             blocks.push(caption);
-            return;
+            continue;
         }
         for (const {kind, label, selected} of parts) {
             if (kind !== active?.kind || kind === "___") {
@@ -71,7 +73,7 @@ export function parse(id: number, text: string): Form {
             if (kind === "___") continue;
             active.options.push({label, selected});
         }
-    });
+    }
     if (!fields.length) add("___", "");
     const html = blocks.map(block => typeof block === "string" ? `<p>${escape(block)}</p>` : control(block)).join("");
     return {html: `<fieldset>${html}</fieldset>`, fields};
@@ -92,7 +94,7 @@ function answer({name, kind, options}: Field, result: Result, images: Image[]) {
     const value = result.data[name];
     if (kind === "___") {
         const text = attach(String(value ?? "").trim(), result.images?.get(name));
-        return text ? {text} : {skipped: true};
+        return text ? {text} : {skipped: true} as const;
     }
     // OMP appends native Other text after the checked values in option order.
     const values = Array.isArray(value) ? value : [value];
@@ -101,7 +103,7 @@ function answer({name, kind, options}: Field, result: Result, images: Image[]) {
         if (values[chosen.length] === `${name}_${i}`) chosen.push(option.label);
     }
     const other = attach(String(values[chosen.length] ?? "").trim(), result.images?.get(name)) || undefined;
-    if (!chosen.length && !other && !notes?.length) return {skipped: true};
+    if (!chosen.length && !other && !notes?.length) return {skipped: true} as const;
     return {chosen: chosen.length ? chosen : undefined, other, ...extra};
 }
 

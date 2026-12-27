@@ -1,12 +1,12 @@
 import { jsx } from "@oh-my-pi/pi-tui";
-import { clean, editPreview } from "./render";
+import { clean, editPreview, previewLines } from "./render";
 import { isUtf8 } from "node:buffer";
-import { execFile, spawn, type ChildProcess } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { existsSync, rmSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { createInterface } from "node:readline";
+import { JsonProcess, terminate } from "./process";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
-import { database, engine, start, type Invocation } from "./engine";
+import { content, conversation, database, enabled, engine, ephemeral, type Engine, type Invocation } from "./engine";
 import { search } from "./web";
 import type { Member } from "./team";
 import { repeatThreshold } from "./context";
@@ -20,26 +20,19 @@ type Command = {
     check?: boolean; env?: Record<string, string>; timeout?: number;
 };
 type Job = {op: "start"; job: number; arg: string | string[]; cwd: string; env?: Record<string, string>};
-type Request = Command | Job | {op: "share"; arg: string; data: string; push: string[]} | {op: "stop"; job: number; arg: null} | {op: "read" | "edit" | "web"; arg: string; extra?: string};
+type Request = Command | Job | {op: "share"; arg: string; data: string; push: string[]} | {op: "stop"; job: number; arg: null} | {op: "read" | "edit" | "web"; arg: string};
 type Capture = {cmd: number; value: string; error?: string};
 type Reply = ({result: string} | {error: string}) & {snapshot?: string; warning?: string};
 const python = fileURLToPath(new URL("./worker.py", import.meta.url));
 
 function checkpointPath(ctx: ExtensionContext) {
-    // Native children can have temporary session files even under --no-session.
-    if (!ctx.sessionManager.getSessionFile() || process.argv.includes("--no-session")) return;
+    if (ephemeral || !ctx.sessionManager.getSessionFile()) return;
     return `${database(ctx.sessionManager.getSessionId())}.python`;
-}
-
-function terminate(child: ChildProcess) {
-    if (!child.pid) return;
-    try { process.kill(-child.pid, "SIGKILL"); }
-    catch { child.kill("SIGKILL"); }
 }
 
 function command({arg, cwd, check, env, timeout}: Command, signal?: AbortSignal, stream?: (data: Buffer) => void) {
     signal?.throwIfAborted();
-    return new Promise<{text: string; code: number | null; failure?: string}>((accept, reject) => {
+    return new Promise<{data: Buffer; code: number | null; failure?: string}>((accept, reject) => {
         const [program, ...args] = typeof arg === "string" ? ["/bin/sh", "-c", `exec 2>&1\n${arg}`] : arg;
         const child = spawn(program, args, {
             cwd, env: env ? {...process.env, ...env} : undefined,
@@ -69,17 +62,12 @@ function command({arg, cwd, check, env, timeout}: Command, signal?: AbortSignal,
             if (signal?.aborted) return reject(signal.reason);
             if (size > maxBytes) return reject(Error("Command output exceeded 32 MiB; narrow it with a pipeline"));
             const failure = timedOut ? `Timeout after ${timeout}s` : killed ? `Signal ${killed}` : code && check !== false ? `Exit ${code}` : undefined;
-            const data = Buffer.concat(chunks);
-            if (!isUtf8(data)) return reject(Error("Non-UTF-8 command output; encode it before returning"));
-            accept({text: data.toString(), code, failure});
+            accept({data: Buffer.concat(chunks), code, failure});
         });
     });
 }
 
-class Worker {
-    private child;
-    private lines;
-    private error?: Error;
+class Worker extends JsonProcess {
     private jobs = new Map<number, AbortController>();
     private notices = new Map<string, string>();
     private mirrors = new Set<(frame: JobFrame) => void>();
@@ -88,11 +76,8 @@ class Worker {
     busy = false;
     shared = new Set<string>();
 
-    constructor(cwd: string, program: string, args: string[]) {
-        this.child = spawn(program, args, {cwd, detached: true, stdio: ["pipe", "pipe", "ignore"]});
-        this.lines = createInterface({input: this.child.stdout, crlfDelay: Infinity})[Symbol.asyncIterator]();
-        this.child.on("error", err => { this.error = err; });
-        this.child.stdin.on("error", err => { this.error = err; });
+    constructor(cwd: string) {
+        super(cwd, "python3", ["-I", "-B", python]);
         this.child.on("exit", () => this.cancelJobs());
     }
 
@@ -118,9 +103,9 @@ class Worker {
         this.notices.set("resume", `Python restored through the last Python call, not later $ captures. Jobs did not resume. Use whos().${omitted}`);
     }
 
-    close() {
+    override close() {
         this.cancelJobs();
-        terminate(this.child);
+        super.close();
     }
 
     private forward(frame: JobFrame) {
@@ -152,7 +137,7 @@ class Worker {
             this.send({snapshot: true});
             const state = await this.next();
             if (state.error) throw Error(state.error);
-            mirror = new Worker(cwd, "python3", ["-I", "-B", python]);
+            mirror = new Worker(cwd);
             mirror.child.once("exit", () => this.mirrors.delete(receive));
             mirror.observed = live;
             mirror.names = new Set(state.names);
@@ -196,17 +181,6 @@ class Worker {
             .catch(() => this.close());
     }
 
-    send(data: object | string) {
-        if (this.error) throw this.error;
-        this.child.stdin.write(JSON.stringify(data) + "\n");
-    }
-
-    async next() {
-        const line = await this.lines.next();
-        if (line.done) throw this.error ?? Error("Worker exited");
-        return JSON.parse(line.value);
-    }
-
     async evaluate(code: string, index: number, execution: Evaluation, checkpoint?: string, signal?: AbortSignal): Promise<Reply> {
         let timer: ReturnType<typeof setTimeout> | undefined;
         const interrupt = () => {
@@ -239,9 +213,10 @@ class Worker {
     }
 }
 
-async function save(call: Invocation, reference: string, text: string) {
+async function save(call: Invocation, kind: "cmd" | "eval", number: number, text: string) {
     if (Buffer.byteLength(text) > maxBytes) throw Error("Output exceeds 32 MiB");
-    await call.request({record: {reference, text}}, "python");
+    const result = await call.request({record: {kind, number, text}}, "python");
+    return result.text;
 }
 
 function filterFor(script: string) {
@@ -267,13 +242,13 @@ function preview(filter: string, data: Buffer, signal?: AbortSignal) {
 
 class Evaluation {
     readonly steps: Step[] = [];
-    private logs = new Map<string, {reference: string; filter?: string}>();
-    private failure?: {text: string; reference: string};
+    private filters = new Map<string, string>();
+    private failure?: {message: string; reference: string};
 
     constructor(private pi: ExtensionAPI, private call: Invocation, readonly member: Member, private update: () => void) {}
 
     async invoke(input: Command): Promise<Capture | {error: string}>;
-    async invoke(input: Request, worker: Worker): Promise<{value: unknown; summary?: string; cmd?: number} | {error: string}>;
+    async invoke(input: Request, worker: Worker): Promise<{value: unknown; cmd?: number} | {error: string}>;
     async invoke(input: Request, worker?: Worker) {
         const {op, arg} = input;
         const {request, signal} = this.call;
@@ -300,17 +275,18 @@ class Evaluation {
                 return {value: input.job};
             }
             if (op === "run") {
-                const {text: reference} = await request({begin: "cmd"}, "python");
-                const {text, failure} = await command(input, signal);
+                const cmd = Number((await request({begin: "cmd"}, "python")).text);
+                const {data, failure} = await command(input, signal);
+                const text = isUtf8(data) ? data.toString()
+                    : (await request({escape: data.toString("base64")}, "python")).text;
                 const size = Buffer.byteLength(text);
                 const filter = !failure && typeof arg === "string" && size >= 1024 ? filterFor(arg) : undefined;
+                if (filter) this.filters.set(Bun.hash(text).toString(), filter);
                 if (size > previewBytes) {
-                    await save(this.call, reference, text);
-                    step.ref = reference;
-                    if (failure) this.failure = {text, reference};
+                    step.ref = await save(this.call, "cmd", cmd, text);
+                    // Python strips trailing whitespace from the formatted traceback, not from Cmd.
+                    if (failure) this.failure = {message: `${failure}\n${text}`.trimEnd(), reference: step.ref};
                 }
-                if (filter || size > previewBytes) this.logs.set(Bun.hash(text).toString(), {reference, filter});
-                const cmd = Number(reference.slice(6));
                 if (failure) {
                     step.status = "error";
                     return {error: failure, cmd, value: text};
@@ -318,14 +294,14 @@ class Evaluation {
                 return {value: text, cmd};
             }
             if (op === "web") {
-                const {value, summary, address} = await search(this.call, arg, input.extra);
+                const {value, address} = await search(this.call, arg);
                 step.ref = address;
-                return {value, summary};
+                return {value};
             }
             const result = await request({[op]: arg}, "python");
             if (result.native) throw Error("This native OMP source needs a direct read");
             if (result.edit) {
-                step.ref = `edit://${result.edit}`;
+                step.ref = `:/edit/${result.edit}`;
                 step.diff = result.diff;
             }
             return {value: result.paths ?? result.text};
@@ -339,30 +315,26 @@ class Evaluation {
     }
 
     evaluation?: string;
-    async finish(reply: Reply, reference: string) {
+    async finish(reply: Reply, number: number) {
         const failed = "error" in reply;
-        if (!failed && reply.result.length >= repeatThreshold && this.pi.getActiveTools().includes("read")) {
-            this.evaluation = reference;
-        }
         const limit = failed ? errorBytes : previewBytes;
         const text = failed ? reply.error : reply.result;
         const data = Buffer.from(text);
-        const log = this.logs.size ? this.logs.get(Bun.hash(text).toString()) : undefined;
-        if (data.length > limit || this.evaluation) await save(this.call, reference, text);
-        const command = failed && this.failure && text.includes(this.failure.text)
-            ? this.failure.reference : log?.reference;
-        const refs = command ? `${command} ${reference}` : reference;
-        if (!failed && log?.filter) {
-            const summary = await preview(log.filter, data, this.call.signal);
+        const fold = !failed && text.length >= repeatThreshold && this.pi.getActiveTools().includes("read");
+        const filter = !failed && this.filters.size && this.filters.get(Bun.hash(text).toString());
+        if (data.length <= limit && !fold && !filter) return text;
+        const reference = await save(this.call, "eval", number, text);
+        if (fold) this.evaluation = reference;
+        if (filter) {
+            const summary = await preview(filter, data, this.call.signal);
             this.call.signal?.throwIfAborted();
-            const compact = `${summary}\nFull: ${data.length > limit ? refs : log.reference}`;
-            if (summary && Buffer.byteLength(compact) < Math.min(limit, data.length) * 0.8) {
-                if (data.length <= limit) await save(this.call, log.reference, text);
-                return compact;
-            }
+            const compact = `${summary}\nFull: ${reference}`;
+            if (summary && Buffer.byteLength(compact) < Math.min(limit, data.length) * 0.8) return compact;
         }
         if (data.length <= limit) return text;
-        const footer = `\nFull: ${refs}`;
+        const command = failed && this.failure && text.includes(this.failure.message)
+            ? `\nCommand output: ${this.failure.reference}` : "";
+        const footer = `\nFull: ${reference}${command}`;
         // Bound the gap marker by the largest line number a cached result can contain.
         const marker = `… ${reference}:${maxBytes}-${maxBytes} …\n`;
         const half = Math.floor((limit - Buffer.byteLength(marker + footer)) / 2);
@@ -373,34 +345,32 @@ class Evaluation {
         if (prefixEnd >= minimum && suffixStart && data.length - suffixStart >= minimum && !/\r(?!\n)/.test(text)) {
             // Reserve space only if the gap actually hides a diagnostic.
             const diagnostic = /^[ \t]*(?:fatal|error|failed|panic|traceback|warning)\b[^\n]{0,100}/imu;
-            const prefixChars = data.toString("utf8", 0, prefixEnd).length;
-            const suffixChars = data.toString("utf8", suffixStart).length;
-            const match = diagnostic.exec(text.slice(prefixChars, text.length - suffixChars));
+            const prefix = data.toString("utf8", 0, prefixEnd);
+            const suffix = data.toString("utf8", suffixStart);
+            const gap = text.slice(prefix.length, text.length - suffix.length);
+            const match = diagnostic.exec(gap);
             let start = prefixEnd, hint = "";
             if (match) {
-                const excerpt = `Excerpt: ${match[0].trim()}\n`;
+                let line = 1;
+                for (let i = 0; i < prefix.length + match.index; i++) if (text[i] === "\n") line++;
+                const excerpt = `${reference}:${line}  ${match[0].trim()}\n`;
                 const shorter = data.lastIndexOf(10, prefixEnd - Buffer.byteLength(excerpt) - 1) + 1;
                 if (shorter >= minimum) {
                     start = shorter;
                     hint = excerpt;
                 }
             }
-            const prefix = data.toString("utf8", 0, start);
-            const first = prefix.split("\n").length;
+            const head = start === prefixEnd ? prefix : data.toString("utf8", 0, start);
+            const first = head.split("\n").length;
             let end = first - 1;
             for (let i = start; i < suffixStart; i++) if (data[i] === 10) end++;
-            return prefix + `… ${reference}:${first}-${end} …\n` + hint + data.toString("utf8", suffixStart) + footer;
+            return head + `… ${reference}:${first}-${end} …\n` + hint + suffix + footer;
         }
         let head = half, tail = data.length - half;
         while ((data[head] & 192) === 128) head--;
         while ((data[tail] & 192) === 128) tail++;
         return data.toString("utf8", 0, head) + "\n…\n" + data.toString("utf8", tail) + footer;
     }
-}
-
-function previewLines(text: string, count: number) {
-    const lines = text.split("\n", count + 1);
-    return lines.length > count ? lines.slice(0, count).join("\n") + "\n…" : text;
 }
 
 type Changes = {diff: string; limited: boolean} | {warning: string};
@@ -410,14 +380,14 @@ export type Snapshot = {session: Session; omitted: string[]};
 
 export class Session {
     private python?: Worker;
-    private observer?: Worker | null;
+    private observer?: JsonProcess | null;
     private shells: Capture[] = [];
     private bytes = 0;
 
     constructor(readonly cwd: string) {}
 
     async resume(path: string, digest: string) {
-        const worker = new Worker(this.cwd, "python3", ["-I", "-B", python]);
+        const worker = new Worker(this.cwd);
         try {
             await worker.resume(path, digest);
             this.python = worker;
@@ -451,11 +421,10 @@ export class Session {
 
     private async boundary(phase: "before" | "after"): Promise<Changes | undefined> {
         if (this.observer === null) return;
-        const observer = this.observer ??= new Worker(this.cwd, engine, ["--watch"]);
+        const observer = this.observer ??= new JsonProcess(this.cwd, engine, ["--watch"]);
         const timeout = setTimeout(() => observer.close(), 10_000);
         try {
-            observer.send(phase);
-            const result = await observer.next();
+            const result = await observer.request(phase);
             if (!result?.disabled) return result ?? undefined;
             this.observer = null;
         } catch {
@@ -469,7 +438,8 @@ export class Session {
 
     async evaluate(code: string, execution: Evaluation, call: Invocation) {
         const shell = code.startsWith("$");
-        const {text: reference, notice} = await call.request({begin: shell || this.python ? "eval" : "fresh"});
+        const start = await call.request({begin: shell || this.python ? "eval" : "fresh"});
+        const number = Number(start.text);
         const warning = await this.boundary("before");
         let reply: Reply;
         if (shell) {
@@ -485,13 +455,13 @@ export class Session {
                 reply = output;
             }
         } else {
-            this.python ??= new Worker(this.cwd, "python3", ["-I", "-B", python]);
-            if (notice) throw Error(notice);
+            this.python ??= new Worker(this.cwd);
+            if (start.notice) throw Error(start.notice);
             try {
                 for (const capture of this.shells) this.python.send(capture);
                 this.shells = [];
                 this.bytes = 0;
-                reply = await this.python.evaluate(code, Number(reference.slice(7)), execution, checkpointPath(call.ctx), call.signal);
+                reply = await this.python.evaluate(code, number, execution, checkpointPath(call.ctx), call.signal);
             } catch (error) {
                 this.python.close();
                 this.python = undefined;
@@ -500,13 +470,13 @@ export class Session {
         }
         call.signal?.throwIfAborted();
         const changes = warning ?? await this.boundary("after");
-        const text = await execution.finish(reply, reference);
+        const text = await execution.finish(reply, number);
         const details = {steps: execution.steps, changes, shell, snapshot: reply.snapshot, evaluation: execution.evaluation};
         return {content: [{type: "text" as const, text}], details, isError: "error" in reply};
     }
 }
 
-export function registerEval(pi: ExtensionAPI, member: Member) {
+export function registerEval(pi: ExtensionAPI, member: Member, store: Engine) {
     const workers = new Map<string, Session>();
     function discard(id: string) {
         workers.get(id)?.close();
@@ -514,7 +484,7 @@ export function registerEval(pi: ExtensionAPI, member: Member) {
     }
     pi.on("session_shutdown", () => { for (const id of workers.keys()) discard(id); });
     async function attach(_: unknown, ctx: ExtensionContext) {
-        const id = ctx.sessionManager.getSessionId();
+        const {id, key, entries} = conversation(ctx);
         const live = member.peer?.python ?? workers.get(id);
         if (live) {
             workers.set(id, live);
@@ -522,9 +492,8 @@ export function registerEval(pi: ExtensionAPI, member: Member) {
             return;
         }
         const path = checkpointPath(ctx);
-        if (!path || !existsSync(database(id))) return;
-        for (const entry of ctx.sessionManager.getBranch().reverse()) {
-            if (entry.type === "reset_boundary") return;
+        if (!path || !existsSync(database(key))) return;
+        for (const entry of entries.reverse()) {
             if (entry.type !== "message" || entry.message.role !== "toolResult" || entry.message.toolName !== "eval") continue;
             const details = entry.message.details as {shell?: boolean; snapshot?: string} | undefined;
             if (details?.shell) continue;
@@ -543,14 +512,16 @@ export function registerEval(pi: ExtensionAPI, member: Member) {
     }
     pi.on("session_start", attach);
     pi.on("session_switch", attach);
-    for (const event of ["session_branch", "session_tree", "session_clear"] as const) {
-        pi.on(event, (_, ctx) => {
-            discard(ctx.sessionManager.getSessionId());
-            if (member.peer) member.peer.python = undefined;
-            const path = checkpointPath(ctx);
-            if (event === "session_clear" && path) rmSync(path, {force: true});
-        });
+    function reset(event: {type: string}, ctx: ExtensionContext) {
+        discard(ctx.sessionManager.getSessionId());
+        if (member.peer) member.peer.python = undefined;
+        if (event.type !== "session_clear") return;
+        const path = checkpointPath(ctx);
+        if (path) rmSync(path, {force: true});
     }
+    pi.on("session_branch", reset);
+    pi.on("session_tree", reset);
+    pi.on("session_clear", reset);
     pi.on("context", ({messages}, ctx) => {
         const worker = workers.get(ctx.sessionManager.getSessionId());
         if (!worker) return;
@@ -560,12 +531,15 @@ export function registerEval(pi: ExtensionAPI, member: Member) {
         if (notices?.length) projected.push({role: "developer", content: notices.join("\n"), timestamp: Date.now()});
         if (notices?.length || projected.length !== messages.length) return {messages: projected};
     });
+    const helpers = ["runner", "parallel", "head", "tail", "grep", "diff", ...["read", "edit", "web"].filter(enabled)];
     pi.registerTool({
         name: "eval", label: "Python", approval: "exec", loadMode: "essential",
-        description: `Use edit directly for ordinary changes. Script writes only for generation or repetitive transformations. Persistent Python 3 REPL. Reuse imports, variables and functions across calls. Import only missing names. Path, subprocess, os, sys, re, json, time and more are preloaded. Define helpers once. Refresh only changed inputs. Filter locally. Print or return only decision-relevant lines (4 KiB preview). Use stored values or read the indicated eval:// range for gaps; do not rerun. Never poll across turns: j=start(cmd); j.wait(60), j.until(predicate, timeout=60), j.new(), j.tail(5); jobs. run(str|argv, cwd=None, env=..., check=True, timeout=seconds), runner, parallel, until, head, tail, grep, diff, read, edit, web. whos(), In, Out, Cmd[-1] (last raw command output), _. $git status for fresh shell. Only when a peer needs data: share("name", push=["Peer"]) publishes to everyone. help://eval`,
+        description: `Persistent Python 3 or $command for fresh shell. Reuse state. Print and last expression (4 KiB). ` +
+            `Path, os, sys, re, json, time, subprocess preloaded. run(str|argv, cwd=None, env=None, check=True, timeout=None) returns text. ` +
+            `${helpers.join(", ")}. whos(), In, Out, _, Cmd[-1]. j=start(cmd); j.wait(60), j.until(predicate), j.tail(), jobs.`,
         parameters: pi.zod.object({c: pi.zod.string()}).strict(),
         async execute(id, {c: code}, signal, update, ctx) {
-            const call = await start(id, ctx, signal);
+            const call = await store.start(id, ctx, signal);
             let session = workers.get(call.id);
             if (!session || session.cwd !== ctx.cwd) {
                 discard(call.id);
@@ -611,7 +585,7 @@ export function registerEval(pi: ExtensionAPI, member: Member) {
                     {t: step.ref ? `  ${step.ref}` : "", s: "accent"},
                 ]}));
             }
-            const output = clean(result.content.flatMap(c => c.type === "text" ? [c.text] : []).join("\n")).trimEnd();
+            const output = clean(content(result)).trimEnd();
             if (output) {
                 const text = options.expanded ? output : previewLines(output, 4);
                 nodes.push(jsx("code", {text, tone: result.isError ? "error" : "muted"}));

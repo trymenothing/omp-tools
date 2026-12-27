@@ -1,14 +1,17 @@
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
-import { askCommand, display, inOrder, isAnswer } from "./engine";
+import { askCommand, content as body, conversation, inOrder, isAnswer, onConversation } from "./engine";
+import { display, previewLines } from "./render";
 import { collect, parse, type Answers, type Form, type Submission } from "./form";
 
 type Question = {id: number; text: string; taskId?: string; pin: boolean; call: string};
 
 function format(reply: Submission) {
     return reply.answers.map((a, i) => {
-        const lines = a.skipped ? ["(skipped)"] : [a.text, a.chosen?.join(", "), a.other,
-            ...a.notes?.map(n => `${n.option}: ${n.text}`) ?? []];
-        return (reply.answers.length > 1 ? `${i + 1}. ` : "") + lines.filter(Boolean).join("\n");
+        const prefix = reply.answers.length > 1 ? `${i + 1}. ` : "";
+        if (a.skipped) return prefix + "(skipped)";
+        if (a.text !== undefined) return prefix + a.text;
+        const notes = a.notes?.map(n => `${n.option}: ${n.text}`) ?? [];
+        return prefix + [a.chosen?.join(", "), a.other, ...notes].filter(Boolean).join("\n");
     }).join("\n");
 }
 
@@ -16,18 +19,13 @@ function numbered(reply: Submission) {
     return `Answer #${reply.id}: ${format(reply)}`;
 }
 
-function body(message: {content: unknown}) {
-    if (typeof message.content === "string") return message.content;
-    return Array.isArray(message.content) ? message.content.filter(c => c.type === "text").map(c => c.text).join("\n") : "";
-}
-
 function isTask(message: {role: string; content?: unknown}) {
-    return message.role === "user" && !isAnswer(body({content: message.content}));
+    return message.role === "user" && !isAnswer(body(message));
 }
 
 function currentTask(ctx: ExtensionContext) {
-    const entry = ctx.sessionManager.getBranch().findLast(e => e.type === "message" && isTask(e.message));
-    if (entry?.type === "message" && entry.message.role === "user") return entry;
+    const entry = conversation(ctx).entries.findLast(e => e.type === "message" && isTask(e.message));
+    if (entry?.type === "message" && entry.message.role === "user") return {id: entry.id, message: entry.message};
 }
 
 class Questions {
@@ -163,7 +161,7 @@ export function registerAsk(pi: ExtensionAPI) {
         questions = new Questions(pi);
         if (!pi.getActiveTools().includes("ask")) return;
         let taskId: string | undefined;
-        for (const e of ctx.sessionManager.getBranch()) {
+        for (const e of conversation(ctx).entries) {
             if (e.type === "message" && isTask(e.message)) taskId = e.id;
             // Older sessions stored the task text. Recover its identity from branch order.
             if (e.type === "custom" && e.customType === "tryhar-question") {
@@ -187,11 +185,7 @@ export function registerAsk(pi: ExtensionAPI) {
         }
         void questions.show(ctx);
     }
-    pi.on("session_start", restore);
-    pi.on("session_switch", restore);
-    pi.on("session_tree", restore);
-    pi.on("session_branch", restore);
-    pi.on("session_clear", restore);
+    onConversation(pi, restore);
     pi.on("session_shutdown", () => questions.close());
     pi.on("agent_start", () => questions.startTurn());
     pi.on("agent_end", ({messages}) => {
@@ -199,7 +193,7 @@ export function registerAsk(pi: ExtensionAPI) {
     });
     pi.registerCommand("questions", {
         description: "Reopen outstanding questions",
-        handler(_args, ctx) { void questions.show(ctx); },
+        handler(_args, ctx) { return questions.show(ctx); },
     });
     pi.registerTool({
         name: "ask", label: "Ask", loadMode: "essential", approval: "read",
@@ -230,9 +224,17 @@ export function registerAsk(pi: ExtensionAPI) {
             }
             return {content: [{type: "text", text: receipt}], details: {}};
         },
-        renderCall(args) {
+        renderCall(args, options) {
             const {text, withdraw} = askCommand(args.c ?? "");
-            return display(withdraw !== undefined ? `Withdraw ${withdraw}` : text?.split("\n")[0] || "Wait");
+            if (withdraw !== undefined) return display(`Withdraw ${withdraw}`);
+            if (!text) return display("Wait");
+            return display(options.expanded ? text : text.split("\n", 1)[0]);
+        },
+        renderResult(result, options) {
+            if (result.isError) return display(body(result), "error");
+            if (!(result.details as {askReplies?: Submission[]})?.askReplies) return;
+            const answer = body(result);
+            return display(`↳ ${options.expanded ? answer : previewLines(answer, 4)}`);
         },
     });
     pi.on("context", ({messages}, ctx) => {

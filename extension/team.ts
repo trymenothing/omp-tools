@@ -1,29 +1,16 @@
-import { AgentRegistry, AgentSession, type ExtensionAPI, type ExtensionContext } from "@oh-my-pi/pi-coding-agent";
-import { existsSync, readFileSync } from "node:fs";
-import { homedir } from "node:os";
-import { join } from "node:path";
-import { forkStore, inOrder } from "./engine";
+import { AgentRegistry, type AgentSession, type ExtensionAPI, type ExtensionContext } from "@oh-my-pi/pi-coding-agent";
+import { Task, peerModel } from "./task";
+import { enabled, forkStore, inOrder, localSession } from "./engine";
 import type { List } from "./todo";
 import type { Session, Snapshot } from "./eval";
 
-const models = {astra: "gpt-6.3-astra", terra: "gpt-6.1-terra", luna: "gpt-6-luna"};
-const policy = `Combine dependent steps in eval until the next decision. Keep data and helpers in Python. Return only evidence needed to decide. Prefer targeted read ranges for source. After compaction, recover unfinished work and check saved state before repeating calls. Never replay side effects to rebuild state.`;
-const delegation = `Work solo by default. Each peer must save substantially more time than startup, coordination and review cost. Separate files or a second opinion alone don't qualify. If unsure, work solo. Subagents must not delegate unless essential to their assignment.
-Coordinate edits. Use ipc for peers, not file writes. Wait only when blocked.`;
-const waitHelp = "Only when blocked on your own OMP job or a reply you requested. Answer peers waiting on you first. Act on results before waiting again. Never poll. For Python jobs use j.wait() in eval.";
-
 type Messages = AgentSession["messages"];
 type Fork = {history: Promise<Messages>; store: ReturnType<typeof forkStore>; snapshot?: Snapshot; key?: string};
-type Launch = {parent: AgentSession; model: string; effort: string; persona: string; prompt: string[]; task: string; fork?: Fork};
-type Peer = {session: AgentSession; persona: string; python?: Session; task?: string};
+type Launch = {parent: AgentSession; persona: string; task: Task; fork?: Fork};
+type Peer = {session: AgentSession; persona: string; python?: Session; task?: Task};
 
 // Native task sessions re-bind this extension in the same process, including on idle wakes.
 const roots = new Map<string, Team>();
-function local(id: string) {
-    const session = AgentRegistry.global().get(id)?.session;
-    if (!(session instanceof AgentSession)) throw Error(`Agent ${id} is not live locally`);
-    return session;
-}
 
 class Team {
     peers = new Map<string, Peer>();
@@ -61,7 +48,7 @@ class Team {
         const targets = broadcast ? [...this.peers.keys()].filter(name => name !== from) : [address];
         for (const to of targets) {
             const peer = this.peers.get(to);
-            if (!peer || peer.session !== local(to)) throw Error(`Unknown peer ${to}`);
+            if (!peer || peer.session !== localSession(to)) throw Error(`Unknown peer ${to}`);
             if (from === to) throw Error(`Already assigned to ${to}`);
             const {session} = peer;
             const delivery = await session.deliverIrcMessage({id: crypto.randomUUID(), from, to, body, broadcast, ts: Date.now()});
@@ -80,7 +67,6 @@ class Team {
 export class Member {
     team = new Team();
     name = "Main";
-    prompt?: string[];
     last: Messages = [];
     afterCompact?: (messages: Messages) => void;
     get peer() { return this.team.peers.get(this.name); }
@@ -109,18 +95,6 @@ export class Member {
     }
 }
 
-function personaPrompt(parent: AgentSession, from: string, persona: string) {
-    const prompt = parent.systemPrompt;
-    if (persona === from) return prompt;
-    const file = (name: string) => join(homedir(), ".omp", name === "self" ? "agent/SYSTEM.md" : `subagents/${name}.md`);
-    const old = existsSync(file(from)) ? readFileSync(file(from), "utf8").trim() : "";
-    const next = readFileSync(file(persona), "utf8").trim();
-    if (!next) throw Error(`Empty persona ${persona}`);
-    if (!old) return [...prompt, next];
-    if (!prompt.some(s => s.includes(old))) throw Error(`Cannot safely replace persona ${from} in the active prompt`);
-    return prompt.map(s => s.replace(old, () => next));
-}
-
 function branch(history: Messages, id: string, name: string, omitted: string[]) {
     const end = history.findLastIndex(m => m.role === "assistant" && m.content.some(c => c.type === "toolCall" && c.id === id));
     if (end < 0) throw Error("Missing fork call in context");
@@ -130,21 +104,14 @@ function branch(history: Messages, id: string, name: string, omitted: string[]) 
         content: [{type: "text" as const, text}], isError: false, timestamp: Date.now()}];
 }
 
-export function registerTeam(pi: ExtensionAPI, enabled: (name: string) => boolean) {
+export function registerTeam(pi: ExtensionAPI) {
     const member = new Member();
     let failure: string | undefined;
     let rootId: string | undefined;
     const active = enabled("task");
     async function attach(_: unknown, ctx: ExtensionContext) {
         const {id, parentId, kind} = ctx.agent;
-        const session = local(id);
-        // Same-name extension tools otherwise get generic cards instead of native phases and task progress.
-        for (const tool of ["todo", "task"]) if (enabled(tool)) session.setToolBuiltIn(tool, true);
-        // /tools reads the live getter, not the separately cached model schema.
-        const wait = session.getToolByName("wait");
-        if (wait && session.hasBuiltInTool("wait")) {
-            Object.defineProperty(wait, "description", {value: waitHelp, configurable: true, enumerable: true});
-        }
+        const session = localSession(id);
         member.name = id;
         if (kind === "main") {
             member.last = [];
@@ -166,7 +133,7 @@ export function registerTeam(pi: ExtensionAPI, enabled: (name: string) => boolea
             return;
         }
         if (!parentId || !active || !ctx.agent.depth) return;
-        const team = roots.get(local(parentId).sessionManager.getSessionId());
+        const team = roots.get(localSession(parentId).sessionManager.getSessionId());
         const launch = team?.launches.get(id);
         if (!launch || !team) {
             failure = `Missing team assignment for ${id}`;
@@ -175,20 +142,19 @@ export function registerTeam(pi: ExtensionAPI, enabled: (name: string) => boolea
         member.team = team;
         failure = `Could not initialize ${id}`;
         roots.set(ctx.sessionManager.getSessionId(), team);
-        team.peers.set(id, {session, persona: launch.persona, task: launch.task, python: launch.fork?.snapshot?.session});
-        const {parent, fork} = launch;
+        const {parent, fork, task, persona} = launch;
+        team.peers.set(id, {session, persona, task, python: fork?.snapshot?.session});
         try {
             await session.setActiveToolsByName(parent.getEnabledToolNames());
-            if (`${ctx.model?.provider}/${ctx.model?.id}` !== launch.model) throw Error(`OMP did not select ${launch.model}`);
+            if (`${ctx.model?.provider}/${ctx.model?.id}` !== task.model) throw Error(`OMP did not select ${task.model}`);
             if (fork) {
                 if (parent.agent.wireTools) session.adoptWireTools(parent.agent.wireTools);
                 session.agent.promptCacheKey = fork.key;
                 const messages = await fork.history;
                 if (!messages.length) throw Error("No usable compacted fork context");
-                fork.store?.install(ctx.sessionManager.getSessionId());
+                fork.store?.install(ctx);
                 session.replaceMessagesFromSessionContext(structuredClone(messages));
             }
-            member.prompt = launch.prompt;
             failure = undefined;
         } catch (error) {
             team.peers.delete(id);
@@ -214,12 +180,12 @@ export function registerTeam(pi: ExtensionAPI, enabled: (name: string) => boolea
     if (active) {
         // OMP logs hook exceptions and proceeds. Abort the actual run on an invalid handoff.
         pi.on("context", (_, ctx) => {
-            if (failure) local(ctx.agent.id).agent.abort(failure);
+            if (failure) localSession(ctx.agent.id).agent.abort(failure);
         });
         pi.on("before_subagent_spawn", e => {
             const plan = e.spawnKey && member.team.launches.get(e.spawnKey);
             if (!plan) return {block: true, reason: "No team assignment for this agent"};
-            return {model: `${plan.model}:${plan.effort}`};
+            return {model: plan.task.selector};
         });
         pi.on("agent_end", () => {
             member.afterCompact?.([]);
@@ -227,26 +193,16 @@ export function registerTeam(pi: ExtensionAPI, enabled: (name: string) => boolea
             member.last = [];
         });
     }
-    pi.on("before_agent_start", ({systemPrompt}, ctx) => {
-        const session = member.peer?.session;
-        const wire = session?.agent.wireTools;
-        // Keep OMP's native wait interruptible and ordered after earlier calls in its batch.
-        if (wire && session?.hasBuiltInTool("wait") && wire.tools.some(t => t.name === "wait" && t.description !== waitHelp)) {
-            session.adoptWireTools({...wire, tools: wire.tools.map(t => t.name === "wait" ? {...t, description: waitHelp} : t)});
-        }
-        if (member.prompt) return {systemPrompt: member.prompt};
-        if (ctx.agent.kind === "sub") return;
-        return {systemPrompt: [...systemPrompt, active ? `${policy}\n${delegation}` : policy]};
-    });
     if (enabled("ipc")) pi.registerTool({
         name: "ipc", label: "IPC", approval: "write", loadMode: "essential",
-        description: "Message peers directly: @Name text, @* broadcast, #3 text to task owner. ? lists peers. Main is the root agent.",
+        description: `@Name text, @* broadcast${enabled("todo") ? ", #3 to task owner" : ""}. ? lists peers. Main is root.` +
+            (enabled("eval") ? ` Python share("name", push=["Peer"]) publishes to everyone.` : ""),
         parameters: pi.zod.object({c: pi.zod.string().min(1)}).strict(),
         async execute(_, {c}, signal, _update, ctx) {
             await inOrder(ctx, signal);
             const {team, name} = member;
             if (c === "?") {
-                const text = [...team.peers].map(([id,p]) => `${id}${id === name ? " (you)" : ""} ${p.task ?? ""}`).join("\n");
+                const text = [...team.peers].map(([id,p]) => `${id}${id === name ? " (you)" : ""} ${p.task?.assignment ?? ""}`).join("\n");
                 return {content: [{type: "text", text}], details: {}};
             }
             const match = /^(?:@([\w.*-]+)|#([1-9]\d*))\s+([\s\S]+)$/.exec(c);
@@ -259,24 +215,18 @@ export function registerTeam(pi: ExtensionAPI, enabled: (name: string) => boolea
     const z = pi.zod;
     pi.registerTool({
         name: "task", label: "Delegate", approval: "exec", loadMode: "essential",
-        description: "Launch one peer only for a substantial net time saving. Pass task as an assignment or #3 from todo, not tasks[]. Defaults: astra, medium, self, fresh context. fork=true inherits the model, persona, history and Python snapshot; call alone. help://task",
+        description: `Launch one peer: assignment${enabled("todo") ? " or #3 from todo" : ""}. Defaults: task role or current model, medium, self, fresh context. fork=true inherits model, persona and context; call alone.`,
         parameters: z.object({task: z.string().trim().min(1), name: z.string().regex(/^[A-Za-z][A-Za-z0-9_]{0,31}$/).optional(),
-            model: z.enum(["astra", "terra", "luna"]).optional(), effort: z.enum(["low", "medium", "high", "xhigh"]).optional(),
+            model: z.string().trim().min(1).optional(), effort: z.enum(["low", "medium", "high", "xhigh"]).optional(),
             persona: z.string().regex(/^[\w-]+$/).optional(), fork: z.boolean().optional()}).strict(),
         async execute(id, args, signal, update, ctx) {
             await inOrder(ctx, signal);
-            if (!ctx.invokeTool || !ctx.model) throw Error("Native OMP task unavailable");
             const {team, peer} = member;
             if (!peer) throw Error("Missing team");
             const parent = peer.session;
-            const current = `${ctx.model.provider}/${ctx.model.id}`;
-            const model = args.fork && !args.model ? current : `openai-codex/${models[args.model ?? "astra"]}`;
+            const model = peerModel(ctx, args);
             const persona = args.persona ?? (args.fork ? peer.persona : "self");
-            if (args.fork && (model !== current || persona !== peer.persona)) throw Error("A fork cannot change model or persona");
-            const prompt = personaPrompt(parent, peer.persona, persona);
-            if (!args.fork && !ctx.modelRegistry.getAvailable().some(m => `${m.provider}/${m.id}` === model)) {
-                throw Error(`Unavailable model ${model}`);
-            }
+            if (args.fork && persona !== peer.persona) throw Error("A fork cannot change persona");
             const fullName = (name: string) => member.name === "Main" ? name : `${member.name}.${name}`;
             const taken = (name: string) => team.launches.has(fullName(name)) || AgentRegistry.global().get(fullName(name));
             let name = args.name;
@@ -285,8 +235,9 @@ export function registerTeam(pi: ExtensionAPI, enabled: (name: string) => boolea
             const key = fullName(name);
             const item = /^#([1-9]\d*)$/.exec(args.task);
             const n = item ? Number(item[1]) : 0;
-            const task = n ? team.item(n).task : args.task;
-            const plan: Launch = {parent, model, persona, prompt, task, effort: args.effort ?? "medium"};
+            const task = new Task({task: n ? team.item(n).task : args.task, model, effort: args.effort ?? "medium",
+                persona: args.fork ? parent.systemPrompt : persona});
+            let fork: Fork | undefined;
             if (args.fork) {
                 const call = parent.messages.findLast(m => m.role === "assistant");
                 if (!call || call.content.filter(c => c.type === "toolCall").length !== 1 ||
@@ -295,7 +246,7 @@ export function registerTeam(pi: ExtensionAPI, enabled: (name: string) => boolea
                 if (!usage) throw Error("Unknown context size; cannot fork");
                 const compact = usage.percent > 40;
                 if (compact && await parent.startBridgeCompaction() !== "armed") throw Error("Could not compact for fork");
-                const store = forkStore(ctx.sessionManager.getSessionId());
+                const store = forkStore(ctx);
                 let snapshot: Snapshot | undefined;
                 try {
                     snapshot = await peer.python?.snapshot();
@@ -312,17 +263,16 @@ export function registerTeam(pi: ExtensionAPI, enabled: (name: string) => boolea
                     } else {
                         history = Promise.resolve(split([...member.last, call]));
                     }
-                    plan.fork = {history, store, snapshot, key: parent.getPromptCacheKeyForModel(ctx.model) ?? parent.agent.sessionId};
+                    fork = {history, store, snapshot, key: parent.getPromptCacheKeyForModel(model) ?? parent.agent.sessionId};
                 } catch (error) {
                     store?.discard();
                     snapshot?.session.close();
                     throw error;
                 }
             }
-            team.launches.set(key, plan);
+            team.launches.set(key, {parent, persona, task, fork});
             try {
-                const result = await ctx.invokeTool({context: `Your peer id is ${key}. Report your findings to ${member.name}.`,
-                    tasks: [{name, task, solutionSpace: "As specified in the assignment"}]}, {signal, onUpdate: update});
+                const result = await task.launch(ctx, {key, name, update}, signal);
                 if (result.isError) {
                     team.release(key);
                     return result;

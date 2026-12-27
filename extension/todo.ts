@@ -1,10 +1,14 @@
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
-import { inOrder } from "./engine";
+import { conversation, enabled, inOrder, onConversation } from "./engine";
 import type { Member } from "./team";
 
 type Item = {group: string; task: string; status: "-" | ">" | "+" | "x"; finding?: string; owner?: string};
 export type List = {first: string; items: Item[]};
 const states = {"-": "pending", ">": "in_progress", "+": "completed", x: "abandoned"} as const;
+
+function label(item: Item) {
+    return item.owner && item.owner !== "Main" ? `@${item.owner} ${item.task}` : item.task;
+}
 
 function phases(list: List) {
     type Task = {content: string; status: typeof states[Item["status"]]; details?: string};
@@ -12,15 +16,22 @@ function phases(list: List) {
     for (const item of list.items) {
         const name = item.group || "Todo";
         if (result.at(-1)?.name !== name) result.push({name, tasks: []});
-        const content = item.owner && item.owner !== "Main" ? `@${item.owner} ${item.task}` : item.task;
-        result.at(-1)!.tasks.push({content, status: states[item.status], details: item.finding});
+        result.at(-1)!.tasks.push({content: label(item), status: states[item.status], details: item.finding});
     }
     return result;
 }
 
 function describe(list: List) {
-    return list.items.map(({group, task, status, finding, owner}, i) =>
-        `${i+1}${status} ${owner ? `@${owner} ` : ""}${group ? `[${group}] ` : ""}${task}${finding ? ` — ${finding}` : ""}`).join("\n");
+    const lines: string[] = [];
+    let group = "";
+    for (const [i, item] of list.items.entries()) {
+        if (group !== item.group) {
+            group = item.group;
+            lines.push(`[${group || "Todo"}]`);
+        }
+        lines.push(`${i + 1}${item.status} ${label(item)}${item.finding ? ` — ${item.finding}` : ""}`);
+    }
+    return lines.join("\n");
 }
 
 function pending(item: Item) {
@@ -85,8 +96,7 @@ export function registerTodo(pi: ExtensionAPI, member: Member) {
         const root = member.peer?.session;
         team.persist = list => root?.commitTodoPhases(phases(list));
         team.list = undefined;
-        for (const e of ctx.sessionManager.getBranch().reverse()) {
-            if (e.type === "reset_boundary") break;
+        for (const e of conversation(ctx).entries.reverse()) {
             if (e.type === "custom" && e.customType === "user_todo_edit") {
                 const saved = (e.data as {phases?: ReturnType<typeof phases>})?.phases;
                 if (!saved) continue;
@@ -102,12 +112,10 @@ export function registerTodo(pi: ExtensionAPI, member: Member) {
         }
         root?.setTodoPhases(team.list ? phases(team.list) : []);
     }
-    for (const event of ["session_start", "session_switch", "session_branch", "session_tree", "session_clear"] as const) {
-        pi.on(event, restore);
-    }
+    onConversation(pi, restore);
     pi.registerTool({
         name: "todo", label: "Todo", approval: "write", loadMode: "essential",
-        description: `Track multi-step work, especially before switching away from unfinished tasks. Skip trivial work. One task per line, optional [group] headings. Batch updates alongside work: 1+ finding (done), 2> progress, + task (append), 3x cancel, 4- reopen, 5~ new text. Record only observed results. ? views the board, 1@Name transfers ownership. help://todo`,
+        description: `One task per line, optional [group] headings. Batch updates: 1+ finding (done), 2> progress, + task, 3x cancel, 4- reopen, 5~ rename${enabled("task") ? ", 6@Peer assign" : ""}. ? lists.`,
         parameters: pi.zod.object({c: pi.zod.string().min(1)}).strict(),
         async execute(id, {c: text}, signal, _update, ctx) {
             await inOrder(ctx, signal);
@@ -138,7 +146,7 @@ export function registerTodo(pi: ExtensionAPI, member: Member) {
         },
     });
     pi.on("context", ({messages}, ctx) => {
-        if (member.prompt || !pi.getActiveTools().includes("todo")) return;
+        if (ctx.agent.kind !== "main" || !pi.getActiveTools().includes("todo")) return;
         const {team} = member;
         // /todo edits the native phases between turns, without invoking the extension tool.
         const native = member.peer?.session.getTodoPhases();

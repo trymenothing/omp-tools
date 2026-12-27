@@ -12,6 +12,8 @@ impl Chat {
         let value = input.replace("$dir", &self.0.path().display().to_string());
         let operation = if input.starts_with('@') {
             Operation::Edit(value)
+        } else if batch == "research" {
+            Operation::Inspect(value)
         } else {
             Operation::Read(value)
         };
@@ -31,6 +33,39 @@ impl Chat {
     }
 }
 
+#[test]
+fn a_failed_request_does_not_shift_stream_replies_or_leak_the_previous_caller() -> Result<()> {
+    use std::io::Write as _;
+    use std::process::{Command, Stdio};
+
+    let dir = tempfile::tempdir()?;
+    fs::write(dir.path().join("note"), "first\nsecond\n")?;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_omp-tools"))
+        .current_dir(dir.path())
+        .arg("--store-v2")
+        .arg("chat.db")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    child.stdin.take().context("missing input")?.write_all(
+        br#"{"batch":"a","caller":"python","read":"note"}
+{"batch":"a","read":"missing"}
+{"batch":"b","read":"note:2"}
+"#,
+    )?;
+    let output = child.wait_with_output()?;
+    assert!(output.status.success());
+    let mut replies =
+        std::str::from_utf8(&output.stdout)?.lines().map(serde_json::from_str::<serde_json::Value>);
+    let first = replies.next().context("missing Python read")??;
+    let error = replies.next().context("missing error")??;
+    let last = replies.next().context("missing model read")??;
+    assert_eq!(first.get("text").and_then(|v| v.as_str()), Some("first\nsecond\n"));
+    assert!(error.get("error").is_some());
+    assert_eq!(last.get("text").and_then(|v| v.as_str()), Some("2  second\n"));
+    assert!(replies.next().is_none());
+    Ok(())
+}
 #[test]
 fn sparse_workbooks_keep_cell_addresses_inside_archives() -> Result<()> {
     use std::io::{Cursor, Write as _};
@@ -158,12 +193,24 @@ fn edits_follow_the_callers_last_published_coordinates() -> Result<()> {
     chat.call("b", "@ $dir/a\n:1+\nextra")?;
     assert_eq!(chat.call("python", "$dir/a:3")?.text, "second\n");
     chat.call("python", "@ $dir/a\n:4\nTHIRD")?;
+    assert_eq!(chat.call("research", "$dir/a:2")?.text, "2  extra\n");
     let reread = chat.call("c", "$dir/a:2-3")?;
     assert_eq!(reread.text, "3  second\n4  THIRD\n");
     assert!(reread.notice.context("shift")?.contains("2 → 3"));
     chat.call("c", "@ $dir/a\n:2\nnew\nblock")?;
     chat.call("d", "@ $dir/a\n:4\nupdated")?;
     assert_eq!(chat.disk("a")?, "first\nextra\nnew\nblock\nupdated\nfourth\n");
+    Ok(())
+}
+
+#[test]
+fn whole_file_and_tail_reads_include_new_boundary_lines() -> Result<()> {
+    let chat = Chat(tempfile::tempdir()?);
+    chat.write("a", "middle\n")?;
+    chat.call("before", "$dir/a")?;
+    chat.call("edit", "@ $dir/a\n:0+\nstart\n:1+\nend")?;
+    assert_eq!(chat.call("after", "$dir/a:1-")?.text, "1  start\n2  middle\n3  end\n");
+    assert_eq!(chat.call("after", "$dir/a:-1")?.text, "3  end\n");
     Ok(())
 }
 
@@ -220,6 +267,39 @@ fn ambiguous_external_changes_block_the_whole_patch() -> Result<()> {
 }
 
 #[test]
+fn corrected_patches_commit_together_only_if_the_retained_files_still_match() -> Result<()> {
+    let chat = Chat(tempfile::tempdir()?);
+    chat.write("a", "A\n")?;
+    chat.write("b", "B\n")?;
+    let correction = |batch| -> Result<String> {
+        let error = chat
+            .call(batch, "@ $dir/a\n:1\nready\n@ $dir/b\n:1/missing\nfixed")
+            .err()
+            .context("expected a conflict")?
+            .to_string();
+        let token = error
+            .split_once("@= ")
+            .and_then(|(_, s)| s.split_whitespace().next())
+            .context("no correction offered")?;
+        assert_eq!(chat.disk("a")?, "A\n");
+        Ok(format!("@= {token}\n@ $dir/b\n:1\nfixed"))
+    };
+    let retry = correction("first")?;
+    chat.write("a", "external\n")?;
+    assert!(chat.call("stale", &retry).is_err());
+    assert_eq!(chat.disk("a")?, "external\n");
+    assert_eq!(chat.disk("b")?, "B\n");
+
+    chat.write("a", "A\n")?;
+    chat.call("retry", &correction("second")?)?;
+    assert_eq!(chat.disk("a")?, "ready\n");
+    assert_eq!(chat.disk("b")?, "fixed\n");
+    chat.call("undo", "@~")?;
+    assert_eq!(chat.disk("a")?, "A\n");
+    assert_eq!(chat.disk("b")?, "B\n");
+    Ok(())
+}
+#[test]
 fn numbered_undo_preserves_later_changes_and_can_itself_be_undone() -> Result<()> {
     let chat = Chat(tempfile::tempdir()?);
     chat.write("old", "left\r\nold content\r\nright\r\n")?;
@@ -230,7 +310,7 @@ fn numbered_undo_preserves_later_changes_and_can_itself_be_undone() -> Result<()
     assert_eq!(result.text, "");
     assert_eq!(chat.disk("nested/out")?, ":1\n\\@ text\n");
     chat.call("b", "@ $dir/new\n:3\nRIGHT")?;
-    assert!(chat.call("c", "edit://1")?.text.contains("+new content"));
+    assert!(chat.call("c", ":/edit/1")?.text.contains("+new content"));
     chat.call("c", "@~ 1")?;
     assert_eq!(chat.disk("old")?, "left\r\nold content\r\nRIGHT\r\n");
     assert!(!chat.0.path().join("nested/out").exists());
@@ -253,9 +333,9 @@ fn cached_views_survive_source_changes_without_rebasing_the_file() -> Result<()>
     let page = chat.call("a", "$dir/a:?TARGET")?;
     let hint = page.notice.context("continuation")?;
     assert!(page.text.len() + hint.len() <= 16384);
-    let next = hint.strip_prefix("Continue: read://").context("cached address")?;
+    let next = hint.strip_prefix("Continue: ").context("cached address")?;
     chat.write("a", "replaced\n")?;
-    let cached = chat.call("b", &format!("read://{next}"))?;
+    let cached = chat.call("b", next)?;
     assert!(cached.text.contains("target "));
     assert!(!cached.text.contains("replaced"));
     assert!(chat.call("c", "@ $dir/a\n:1\nwrong").is_err());

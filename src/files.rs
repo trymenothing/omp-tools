@@ -64,6 +64,10 @@ pub(super) fn read_bytes(path: &Path, range: Range<u64>) -> Result<String> {
     ensure!(size <= MAX_SOURCE as u64, "Byte range exceeds 16 MiB");
     let mut bytes = vec![0; usize::try_from(size)?];
     fs::File::open(path)?.read_exact_at(&mut bytes, range.start)?;
+    escaped(&bytes)
+}
+
+pub(super) fn escaped(bytes: &[u8]) -> Result<String> {
     let mut text = String::new();
     for chunk in bytes.utf8_chunks() {
         for c in chunk.valid().chars() {

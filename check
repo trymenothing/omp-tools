@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")"
-python3 -I -B extension/test_worker.py
+python3 -I -B tests/test_worker.py
 if ! command -v cargo >/dev/null 2>&1; then
     export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
 fi
@@ -9,3 +9,4 @@ cargo fmt -- --check
 cargo clippy --locked --all-targets -- -D warnings
 RUSTDOCFLAGS="${RUSTDOCFLAGS:-} -D warnings" cargo doc --locked --no-deps
 cargo test --locked
+python3 -I -B tests/test_omp.py

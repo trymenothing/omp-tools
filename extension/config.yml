@@ -9,8 +9,6 @@ wait:
   idleTimeout: none
 compaction:
   supersedeReads: false
-  modelThresholds:
-    openai-codex/gpt-6.1-terra: 500000
 task:
   # The extension binds each native child to the same in-process team.
   workerThreads: 0

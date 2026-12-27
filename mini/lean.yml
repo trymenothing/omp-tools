@@ -1,3 +1,0 @@
-compaction:
-  # A newer read may reference an earlier full result. Keep that anchor.
-  supersedeReads: false

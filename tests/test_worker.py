@@ -11,7 +11,7 @@ from pathlib import Path
 class WorkerTest(unittest.TestCase):
     def setUp(self):
         self.worker = subprocess.Popen(
-            [sys.executable, "-I", "-B", Path(__file__).with_name("worker.py")],
+            [sys.executable, "-I", "-B", Path(__file__).parents[1] / "extension" / "worker.py"],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0,
         )
 

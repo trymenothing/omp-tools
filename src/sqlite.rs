@@ -211,8 +211,7 @@ pub(super) fn read(path: &str) -> Result<Option<String>> {
     let (selector, query) = rest.split_once('?').unwrap_or((rest, ""));
     let db = if let Some((outer, member)) = file.split_once("!/") {
         let members = address::Address::members(member)?;
-        let sources::Member::Data(data) =
-            sources::archive(Path::new(&address::local(outer)?), &members)?
+        let sources::Member::Data(data) = sources::archive(&address::local(outer)?, &members)?
         else {
             return Ok(None);
         };
@@ -221,7 +220,7 @@ pub(super) fn read(path: &str) -> Result<Option<String>> {
         db
     } else {
         let file = address::local(file)?;
-        if Path::new(&file).is_dir() {
+        if file.is_dir() {
             return Ok(None);
         }
         Connection::open_with_flags(file, OpenFlags::SQLITE_OPEN_READ_ONLY)?

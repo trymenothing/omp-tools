@@ -4,7 +4,10 @@ use std::path::Path;
 use tree_sitter::{Node, Parser};
 
 pub(super) fn outline(path: &Path, text: &str) -> Option<String> {
-    if text.len() > 2 * 1024 * 1024 || crate::files::lines(text).any(|s| s.ends_with('\r')) {
+    if text.len() <= 2048
+        || text.len() > 2 * 1024 * 1024
+        || crate::files::lines(text).any(|s| s.ends_with('\r'))
+    {
         return None;
     }
     let lang = match path.extension()?.to_str()? {

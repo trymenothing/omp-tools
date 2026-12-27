@@ -1,6 +1,7 @@
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
@@ -10,7 +11,7 @@ use similar::TextDiff;
 use crate::files::{self, Change, File, absolute};
 use crate::patch::{Action, Edit, FilePatch, Patch, Target};
 use crate::view::{self, Coordinates, Splice, Transition, View};
-use crate::{LIMIT, Output, Session};
+use crate::{Caller, LIMIT, MAX_SOURCE, Output, Session, utf8};
 
 struct Plan {
     change: Change,
@@ -158,7 +159,7 @@ fn conflict(
         end = i + 1;
     }
     view.publish(session, std::iter::once(first..end).collect());
-    if let Err(e) = view.save(&session.db, path) {
+    if let Err(e) = view.save(session.db, path) {
         return e;
     }
     anyhow::anyhow!(text)
@@ -172,7 +173,7 @@ fn resolve(view: &Coordinates, edit: &Edit) -> Result<Range<usize>, Range<usize>
     view.locate(request)
 }
 
-impl Session {
+impl Session<'_> {
     fn update(
         &self,
         before: File,
@@ -228,10 +229,85 @@ impl Session {
         Ok(Plan { view, change: Change::Delete(before) })
     }
 
+    fn resume(&self, id: &str, files: &[FilePatch]) -> Result<Vec<Plan>> {
+        ensure!(matches!(self.caller, Caller::Model), "Use a direct edit to resume a patch");
+        let (paths, changes): (String, String) = self
+            .db
+            .query_row(
+                "DELETE FROM draft WHERE token=? AND cwd=? RETURNING rejected,changes",
+                params![id, utf8(&std::env::current_dir()?)?],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .context("Draft unavailable. Resend the full patch")?;
+        let rejected: BTreeSet<PathBuf> = serde_json::from_str(&paths)?;
+        ensure!(
+            files.iter().map(|f| f.path.clone()).collect::<BTreeSet<_>>() == rejected,
+            "Expected exactly the rejected paths. Resend the full patch"
+        );
+        let mut plans = Vec::new();
+        for change in serde_json::from_str::<Vec<Change>>(&changes)? {
+            // The bytes are frozen and checked by commit, but intervening reads
+            // can have published new coordinates for a retained file.
+            let view = if let Some(before) = change.before() {
+                View::load(self, &before.path, &before.text, true)?
+            } else {
+                View::fresh(&change.after().context("Missing created file")?.text)
+            };
+            plans.push(Plan { change, view });
+        }
+        Ok(plans)
+    }
+
+    fn prepare(&self, files: Vec<FilePatch>, mut plans: Vec<Plan>) -> Result<Vec<Plan>> {
+        let mut rejected = BTreeSet::new();
+        let mut errors = String::new();
+        for file in files {
+            let path = file.path.clone();
+            match self.plan(file) {
+                Ok(plan) => plans.push(plan),
+                Err(error) => {
+                    rejected.insert(path);
+                    if errors.len() < LIMIT {
+                        writeln!(errors, "{error:#}")?;
+                    }
+                }
+            }
+        }
+        if rejected.is_empty() {
+            return Ok(plans);
+        }
+        let ready: Vec<_> = plans.into_iter().map(|p| p.change).collect();
+        let bytes: usize = ready
+            .iter()
+            .flat_map(|c| [c.before(), c.after()])
+            .flatten()
+            .map(|f| f.text.len())
+            .sum();
+        if matches!(self.caller, Caller::Model) && !ready.is_empty() && bytes <= 2 * MAX_SOURCE {
+            let paths = serde_json::to_string(&rejected)?;
+            let id: String = self.db.query_row(
+                "INSERT INTO draft(singleton,cwd,rejected,changes) VALUES(1,?,?,?) RETURNING token",
+                params![utf8(&std::env::current_dir()?)?, paths, serde_json::to_string(&ready)?],
+                |r| r.get(0),
+            )?;
+            write!(
+                errors,
+                "Nothing written. Keep the other files by starting the next edit with @= {id} on its own line. Resend only corrected sections for {paths}."
+            )?;
+        }
+        anyhow::bail!("{}", errors.trim_end())
+    }
+
     pub(super) fn edit(&self, text: &str) -> Result<Output> {
-        let plans = match Patch::parse(text)? {
-            Patch::Files(files) => {
-                files.into_iter().map(|p| self.plan(p)).collect::<Result<Vec<_>>>()?
+        let patch = Patch::parse(text)?;
+        if !matches!(patch, Patch::Files { retry: Some(_), .. }) {
+            self.db.execute("DELETE FROM draft", [])?;
+        }
+        let plans = match patch {
+            Patch::Files { retry, files } => {
+                let ready =
+                    retry.map(|id| self.resume(id, &files)).transpose()?.unwrap_or_default();
+                self.prepare(files, ready)?
             }
             Patch::Undo(id) => self
                 .history(id)?
@@ -275,17 +351,8 @@ impl Session {
         Ok(serde_json::from_str(&data)?)
     }
 
-    pub(super) fn log(&self, number: &str) -> Result<String> {
-        if !number.is_empty() {
-            return diff(&self.history(Some(number.parse()?))?);
-        }
-        let mut stmt = self.db.prepare("SELECT id,paths FROM history ORDER BY id DESC LIMIT 50")?;
-        let mut text = String::new();
-        let mut rows = stmt.query([])?;
-        while let Some(row) = rows.next()? {
-            writeln!(text, "edit://{}  {}", row.get::<_, i64>(0)?, row.get::<_, String>(1)?)?;
-        }
-        Ok(text)
+    pub(super) fn edit_diff(&self, number: i64) -> Result<String> {
+        diff(&self.history(Some(number))?)
     }
 
     fn inverse(&self, change: Change) -> Result<Plan> {

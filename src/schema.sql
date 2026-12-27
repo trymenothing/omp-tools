@@ -7,6 +7,13 @@ CREATE TABLE IF NOT EXISTS edits (
     paths TEXT NOT NULL,
     changes TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS draft (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    token TEXT NOT NULL DEFAULT (lower(hex(randomblob(4)))),
+    cwd TEXT NOT NULL,
+    rejected TEXT NOT NULL,
+    changes TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS pending (paths TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS checkpoint (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),

@@ -66,10 +66,10 @@ fn path(s: &str) -> Result<PathBuf> {
             && !s.contains('\0'),
         "Invalid file path"
     );
-    Ok(address::local(s)?.into())
+    address::local(s)
 }
 
-pub(super) fn parse(text: &str) -> Result<Vec<FilePatch>> {
+fn parse(text: &str) -> Result<Vec<FilePatch>> {
     let mut lines = text.lines().peekable();
     let mut files = Vec::new();
     while let Some(line) = lines.next() {
@@ -112,13 +112,13 @@ pub(super) fn parse(text: &str) -> Result<Vec<FilePatch>> {
     Ok(files)
 }
 
-pub(super) enum Patch {
-    Files(Vec<FilePatch>),
+pub(super) enum Patch<'a> {
+    Files { retry: Option<&'a str>, files: Vec<FilePatch> },
     Undo(Option<i64>),
 }
 
-impl Patch {
-    pub(super) fn parse(text: &str) -> Result<Self> {
+impl<'a> Patch<'a> {
+    pub(super) fn parse(text: &'a str) -> Result<Self> {
         let first = text.strip_suffix("\r\n").or_else(|| text.strip_suffix('\n')).unwrap_or(text);
         if first == "@~" {
             return Ok(Self::Undo(None));
@@ -126,6 +126,12 @@ impl Patch {
         if let Some(id) = first.strip_prefix("@~ ") {
             return Ok(Self::Undo(Some(id.parse().context("Expected @~ NUMBER alone")?)));
         }
-        Ok(Self::Files(parse(text)?))
+        let (retry, body) = if let Some(patch) = text.strip_prefix("@= ") {
+            let (id, body) = patch.split_once('\n').context("Missing corrected file sections")?;
+            (Some(id.trim()), body)
+        } else {
+            (None, text)
+        };
+        Ok(Self::Files { retry, files: parse(body)? })
     }
 }

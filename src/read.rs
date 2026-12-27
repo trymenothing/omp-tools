@@ -7,7 +7,7 @@ use anyhow::{Context, Result, bail, ensure};
 use base64::prelude::{BASE64_STANDARD, Engine as _};
 use serde_json::Value;
 
-use crate::address::{self, Address, Selection};
+use crate::address::{self, Address, Lines, Selection};
 use crate::files;
 use crate::outline::outline;
 use crate::sources::{self, Member, Tree};
@@ -61,13 +61,22 @@ fn ranges(
             let count = coords.map_or(lines.len(), |c| c.count);
             let mut selected = Vec::new();
             for range in ranges {
+                // Whole files and tails refer to disk boundaries, not lines that
+                // happened to be first or last at the previous read.
+                if matches!(range, Lines::From { first: 1, last: None } | Lines::Tail(_)) {
+                    selected.push(range.range(lines.len()));
+                    continue;
+                }
                 let mut old = range.range(count);
                 old.end = old.end.min(count);
                 if old.start >= old.end {
                     continue;
                 }
-                let now =
+                let mut now =
                     coords.map_or(old.clone(), |c| c.locate(old).unwrap_or_else(|current| current));
+                if matches!(range, Lines::From { last: None, .. }) {
+                    now.end = lines.len();
+                }
                 selected.push(now);
             }
             selected
@@ -86,6 +95,32 @@ fn ranges(
         }
     }
     Ok(merged)
+}
+
+// Measure only through the first page. Reserve room for a continuation
+// once we know the entire selection won't fit.
+fn page_break(
+    lines: &[&str],
+    ranges: &[Range<usize>],
+    raw: bool,
+    budget: usize,
+    reserve: usize,
+) -> Result<Option<usize>> {
+    let mut bytes = 0;
+    let mut cut = None;
+    for i in ranges.iter().cloned().flatten() {
+        bytes += lines.get(i).context("Missing line")?.len();
+        if !raw {
+            bytes += (i + 1).ilog10() as usize + 3;
+        }
+        if bytes + reserve > budget {
+            cut.get_or_insert(i);
+        }
+        if bytes > budget {
+            return Ok(cut);
+        }
+    }
+    Ok(None)
 }
 
 fn render(lines: &[&str], ranges: &[Range<usize>], raw: bool) -> Result<String> {
@@ -118,13 +153,22 @@ fn json_view(text: &str) -> Result<String> {
     Ok(text.into())
 }
 
-impl Session {
-    pub(super) fn read(self, path: &str) -> Result<Output> {
+impl Session<'_> {
+    pub(super) fn read(self, path: &str, track_view: bool) -> Result<Output> {
         if path.starts_with("https://") || path.starts_with("http://") {
             return self.present(sources::url(path, matches!(self.caller, Caller::Python))?);
         }
+        if path.starts_with(":/") {
+            return self.resource(&Address::parse(path)?);
+        }
+        if let Some((kind, key)) = path.split_once("://")
+            && key.starts_with(|c: char| c.is_ascii_digit())
+            && let Some(link) = self.saved_link(kind, key)?
+        {
+            return self.resource(&Address::parse(&link)?);
+        }
         if let Some((source, range)) = address::byte_range(path)? {
-            let text = files::read_bytes(Path::new(&source), range)?;
+            let text = files::read_bytes(&source, range)?;
             if matches!(self.caller, Caller::Model) && text.len() > self.budget {
                 return self.chunk(&self.cache(&text)?, &text, 0);
             }
@@ -133,46 +177,65 @@ impl Session {
         if let Some(text) = sqlite::read(path)? {
             return self.present(text);
         }
-        self.read_address(&Address::parse(path)?)
+        self.read_address(&Address::parse(path)?, track_view)
     }
 
-    fn read_address(mut self, address: &Address<'_>) -> Result<Output> {
+    pub(super) fn listing(&self, address: &Address<'_>, text: String) -> Result<Output> {
+        if matches!(address.selection, Selection::All) {
+            return self.present(text);
+        }
+        Ok(self.lines(address, &text, None)?.output)
+    }
+
+    fn resource(&self, address: &Address<'_>) -> Result<Output> {
+        let key = &address.source[2..];
+        let (kind, item) = key.split_once('/').map_or((key, None), |(k, i)| (k, Some(i)));
+        let text = match (kind, item) {
+            ("web", Some(item)) => self.web(item)?,
+            ("edit", Some(item)) => self.edit_diff(item.parse()?)?,
+            (id, offset) if let Ok(id) = id.parse::<i64>() => {
+                let text: String = self
+                    .db
+                    .query_row("SELECT body FROM cache WHERE id=?", [id], |r| r.get(0))
+                    .context("Snapshot unavailable in this chat; not rerun or refetched")?;
+                if let Some(offset) = offset {
+                    ensure!(matches!(address.selection, Selection::All), "Use selectors on :/{id}");
+                    return self.chunk(&format!(":/{id}"), &text, offset.parse()?);
+                }
+                text
+            }
+            (name, None) => {
+                let text = self.index(name)?;
+                if text.is_empty() && matches!(self.caller, Caller::Model) {
+                    return Ok(Output::text(format!("No saved {name} entries")));
+                }
+                return self.listing(address, text);
+            }
+            _ => bail!("Unknown resource :/{key}. Read :/ for the index"),
+        };
+        Ok(self.lines(address, &text, None)?.output)
+    }
+
+    fn read_address(mut self, address: &Address<'_>, track_view: bool) -> Result<Output> {
         let source = address.source;
-        if let Some(reference) = source.strip_prefix("read://") {
-            let (id, offset) = reference.split_once('/').unwrap_or((reference, "0"));
-            let text: String = self
-                .db
-                .query_row("SELECT body FROM cache WHERE id=?", [id.parse::<i64>()?], |r| r.get(0))
-                .context("Snapshot unavailable in this chat; not refetched")?;
-            if offset != "0" {
-                return self.chunk(&format!("read://{id}"), &text, offset.parse()?);
-            }
-            return Ok(self.lines(address, &text, None)?.output);
-        }
-        if let Some(id) = source.strip_prefix("edit://") {
-            return Ok(self.lines(address, &self.log(id)?, None)?.output);
-        }
-        if let Some((scheme, _)) = source.split_once("://") {
-            if matches!(scheme, "cmd" | "eval" | "web") {
-                let text = self.reference(source)?;
-                return Ok(self.lines(address, &text, None)?.output);
-            }
-            ensure!(scheme != "chat", "No such chat reference in this chat");
+        if source.contains("://") {
             return Ok(Output { native: true, ..Output::default() });
         }
         if let Some((file, member)) = address.archive() {
             return self.archive(address, file, member);
         }
         let local = address::local(source)?;
-        let path = Path::new(&local);
-        if path.is_dir() {
-            return self.tree(address, &Tree::local(path)?);
+        if local.is_dir() {
+            return self.tree(address, &Tree::local(&local)?);
         }
-        let path = path.canonicalize().with_context(|| format!("Cannot open {source}"))?;
-        if local.to_ascii_lowercase().ends_with(".xlsx") {
+        let path = local.canonicalize().with_context(|| format!("Cannot open {source}"))?;
+        if local.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("xlsx")) {
             return self.sheet(address, std::fs::File::open(path)?);
         }
         let text = files::read_text(&path)?;
+        if !track_view {
+            return Ok(self.source(address, &path, &text, None)?.output);
+        }
         let mut view = View::load(&self, &path, &text, false)?;
         let mut shifts = view.coordinates(&self.caller).shifts();
         if !shifts.is_empty() {
@@ -185,15 +248,18 @@ impl Session {
             }
             page.output.notice = Some(shifts);
         }
+        if matches!(self.caller, Caller::Model) && !address.raw && !page.shown.is_empty() {
+            page.output.file = Some(path.clone());
+        }
         view.publish_read(&self, page.shown);
-        view.save(&self.db, &path)?;
+        view.save(self.db, &path)?;
         Ok(page.output)
     }
 
     fn archive(&self, address: &Address<'_>, file: &str, member: &str) -> Result<Output> {
         let members = Address::members(member)?;
         let path = members.last().context("Missing archive member")?;
-        match sources::archive(Path::new(&address::local(file)?), &members)? {
+        match sources::archive(&address::local(file)?, &members)? {
             Member::Tree(tree) => self.tree(address, &tree),
             Member::Data(data) => {
                 let ext = path
@@ -291,61 +357,53 @@ impl Session {
 
     fn lines(&self, address: &Address<'_>, text: &str, view: Option<&mut View>) -> Result<Page> {
         let raw = address.raw || matches!(self.caller, Caller::Python);
+        if raw
+            && matches!(address.selection, Selection::All)
+            && (matches!(self.caller, Caller::Python) || text.len() <= self.budget)
+        {
+            return Ok(Page::complete(&self.caller, text.into(), vec![], &address.selection, 0));
+        }
         let text = if raw { text } else { files::body(text) };
         let lines: Vec<_> = files::lines(text).collect();
         let mut shown = ranges(&lines, &address.selection, view, &self.caller)?;
-        let body = render(&lines, &shown, raw)?;
-        if matches!(self.caller, Caller::Python) || body.len() <= self.budget {
+        let cut = if matches!(self.caller, Caller::Model) {
+            page_break(&lines, &shown, raw, self.budget, address.source.len() + 64)?
+        } else {
+            None
+        };
+        let Some(cut) = cut else {
+            let body = render(&lines, &shown, raw)?;
             let selection = &address.selection;
             return Ok(Page::complete(&self.caller, body, shown, selection, lines.len()));
-        }
-        let cached = address.source.starts_with("read://");
-        if matches!(address.selection, Selection::Search(_)) && !cached {
-            let id = self.cache(&body)?;
-            let snapshot = Address { source: &id, selection: Selection::All, raw };
-            let output = self.lines(&snapshot, &body, None)?.output;
+        };
+        if matches!(address.selection, Selection::Search(_)) {
+            let output = self.present(render(&lines, &shown, raw)?)?;
             return Ok(Page { output, shown: vec![] });
         }
-        let mut size = 0;
-        let mut next = Vec::new();
-        for range in &mut shown {
-            for i in range.clone() {
-                let bytes = lines.get(i).context("Missing line")?.len()
-                    + if raw { 0 } else { (i + 1).to_string().len() + 2 };
-                if !next.is_empty() || size + bytes + address.source.len() + 64 > self.budget {
-                    next.push(i..range.end);
-                    range.end = i;
-                    break;
-                }
-                size += bytes;
-            }
-        }
-        if size == 0 {
-            if cached {
-                let start = next.first().context("Missing line")?.start;
-                let offset = lines.iter().take(start).map(|s| s.len()).sum();
+        if shown.first().is_some_and(|r| r.start == cut) {
+            // A byte cursor can only represent a verbatim suffix of the snapshot.
+            if raw
+                && address.source.strip_prefix(":/").is_some_and(|id| id.parse::<i64>().is_ok())
+                && matches!(shown.as_slice(), [r] if r.end == lines.len())
+            {
+                let offset = lines.iter().take(cut).map(|s| s.len()).sum();
                 let output = self.chunk(address.source, text, offset)?;
                 return Ok(Page { output, shown: vec![] });
             }
+            let body = render(&lines, &shown, raw)?;
             let id = self.cache(&body)?;
             return Ok(Page { output: self.chunk(&id, &body, 0)?, shown: vec![] });
         }
-        shown.retain(|r| !r.is_empty());
+        let hint = address.continuation(&shown, cut, lines.len());
+        shown.retain_mut(|r| {
+            r.end = r.end.min(cut);
+            r.start < r.end
+        });
         let mut output = Output::text(render(&lines, &shown, raw)?);
-        let suffix = if raw { ":raw" } else { "" };
-        let selectors = next
-            .iter()
-            .map(|r| {
-                if r.end == lines.len() {
-                    format!("{}-", r.start + 1)
-                } else {
-                    format!("{}-{}", r.start + 1, r.end)
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(",");
-        let hint = format!("Continue: {}:{selectors}{suffix}", address.source);
-        ensure!(size + hint.len() < self.budget, "Too many disjoint ranges; narrow selection");
+        ensure!(
+            output.text.len() + hint.len() < self.budget,
+            "Too many disjoint ranges; narrow selection"
+        );
         output.notice = Some(hint);
         Ok(Page { output, shown })
     }
@@ -365,7 +423,7 @@ impl Session {
             return Ok(Output::text(text));
         }
         let id = self.cache(&text)?;
-        let address = Address::parse(&id)?;
+        let address = Address { source: &id, selection: Selection::All, raw: true };
         Ok(self.lines(&address, &text, None)?.output)
     }
 }
