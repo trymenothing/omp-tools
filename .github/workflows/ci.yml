@@ -15,6 +15,7 @@ env:
 
 jobs:
   linux:
+    name: Linux ${{ matrix.arch }}
     strategy:
       fail-fast: false
       matrix:
@@ -52,6 +53,8 @@ jobs:
           ./package
           tar -xzf target/omp-tools-linux-${{ matrix.arch }}.tar.gz -C "$RUNNER_TEMP"
           OMP_TOOLS_PACKAGE="$RUNNER_TEMP/omp-tools" python3 -I -B tests/test_omp.py
+          # A dynamically linked build could pass the fixture on the runner but fail on Alpine.
+          file "$RUNNER_TEMP/omp-tools/target/release/omp-tools" | grep -E '(static-pie|statically) linked'
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: github.event_name != 'pull_request'
         with:
