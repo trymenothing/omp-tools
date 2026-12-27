@@ -1,0 +1,58 @@
+[package]
+name = "omp-tools"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+anyhow = "1"
+base64 = { version = "0.23", default-features = false, features = ["alloc"] }
+flate2 = "1"
+htmd = "0.8"
+ignore = "0.4"
+nix = { version = "0.32", features = ["inotify"] }
+percent-encoding = { version = "2.3.2", default-features = false, features = ["alloc"] }
+roxmltree = { version = "0.21", default-features = false, features = ["std"] }
+rusqlite = { version = "0.44", default-features = false, features = ["bundled", "hooks", "limits", "serialize"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+similar = "3.3"
+tar = { version = "0.4", default-features = false }
+tempfile = "3"
+tree-sitter = "0.27"
+tree-sitter-javascript = "0.25"
+tree-sitter-python = "0.25"
+tree-sitter-rust = "0.24"
+tree-sitter-typescript = "0.23"
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
+
+[profile.dev]
+debug = "line-tables-only"
+
+[lints.rust]
+unsafe_code = "forbid"
+unreachable_pub = "deny"
+unused_must_use = "deny"
+unfulfilled_lint_expectations = "deny"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "deny", priority = -1 }
+missing_errors_doc = "allow"
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"
+dbg_macro = "deny"
+expect_used = "deny"
+unwrap_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+indexing_slicing = "deny"
+let_underscore_must_use = "deny"
+exit = "deny"
+clone_on_ref_ptr = "deny"
+large_futures = "deny"
+await_holding_lock = "deny"
+wildcard_enum_match_arm = "deny"
+fn_params_excessive_bools = "deny"
+cognitive_complexity = "deny"

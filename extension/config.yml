@@ -1,0 +1,28 @@
+tools:
+  intentTracing: false
+todo:
+  enabled: true
+  reminders: false
+  midRunNudges: off
+wait:
+  # Wake on news, not on an idle timer that costs another model request.
+  idleTimeout: none
+compaction:
+  supersedeReads: false
+  modelThresholds:
+    openai-codex/gpt-6.1-terra: 500000
+task:
+  # The extension binds each native child to the same in-process team.
+  workerThreads: 0
+  speculativeLaunch: false
+  maxConcurrency: 4
+  maxRecursionDepth: 4
+  crossInstance: false
+  batch: true
+# These namespaces and their prompt instructions require OMP's JavaScript eval.
+browser:
+  enabled: false
+commit:
+  enabled: false
+disassembler:
+  backend: none
