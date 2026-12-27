@@ -71,13 +71,19 @@ class Provider(BaseHTTPRequestHandler):
         self.reply("\n\n".join(events) + "\n\ndata: [DONE]\n\n", "text/event-stream")
 
 
-def run_omp(root, base):
+def launcher(root):
+    if package := os.environ.get("OMP_TOOLS_PACKAGE"):
+        return Path(package).resolve() / "bin/omp"
     # The pre-commit hook uses an isolated checkout and an external Cargo target.
     binary = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target")) / "debug/omp-tools"
     for directory in ("bin", "extension", "prompts"):
         shutil.copytree(ROOT / directory, root / directory)
     (root / "target/release").mkdir(parents=True)
     (root / "target/release/omp-tools").symlink_to(binary.resolve(strict=True))
+    return root / "bin/omp"
+
+
+def run_omp(root, base):
     home = root / "home"
     agent = home / ".omp/agent"
     agent.mkdir(parents=True)
@@ -97,7 +103,7 @@ def run_omp(root, base):
     project.mkdir()
     env = {"HOME": str(home), "PATH": os.environ["PATH"], "OMP_BIN": os.environ.get("OMP_BIN", "/usr/local/bin/omp"),
            "PI_PROXY": "http://127.0.0.1:1", "NO_PROXY": "127.0.0.1"}
-    result = subprocess.run([root / "bin/omp", "--no-session", "--no-title", "--model", "fixture/main", "-p", "Test"],
+    result = subprocess.run([launcher(root), "--no-session", "--no-title", "--model", "fixture/main", "-p", "Test"],
                             cwd=project, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=40)
     if result.returncode:
         raise AssertionError(result.stderr or result.stdout)

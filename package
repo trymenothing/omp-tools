@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")"
+
+case "$(uname -m)" in
+    x86_64) arch=x64 ;;
+    aarch64) arch=arm64 ;;
+    *) echo "Unsupported architecture: $(uname -m)" >&2; exit 1 ;;
+esac
+
+target="$(uname -m)-unknown-linux-musl"
+if command -v musl-gcc >/dev/null; then
+    export "CC_${target//-/_}=musl-gcc"
+fi
+# Release archives use static musl even when .cargo/config.toml selects dynamic linking.
+RUSTFLAGS='-C target-feature=+crt-static' CARGO_PROFILE_RELEASE_STRIP=symbols \
+    cargo build --locked --release --target "$target"
+
+stage=$(mktemp -d)
+trap 'rm -rf "$stage"' EXIT
+root="$stage/omp-tools"
+mkdir -p "$root/target/release"
+cp "target/$target/release/omp-tools" "$root/target/release/"
+cp -R bin docs extension prompts README.md LICENSE rounds.py "$root/"
+
+mkdir "$root/licenses"
+cp "$(rustc --print sysroot)/share/doc/rust/COPYRIGHT-library.html" "$root/licenses/"
+cp licenses/musl.txt "$root/licenses/"
+shopt -s nocaseglob nullglob
+cargo metadata --locked --offline --format-version 1 --filter-platform "$target" |
+    jq -r '.packages[] | select(.source) | [.name, .version, .manifest_path] | @tsv' |
+    while IFS=$'\t' read -r name version manifest; do
+        dir=${manifest%/*}
+        notices=("$dir"/{license,licence,copying,notice,copyright}*)
+        # The published grammar crate omits its upstream LICENSE.
+        if [[ $name-$version == tree-sitter-typescript-0.23.2 ]]; then
+            notices=(licenses/tree-sitter-typescript.txt)
+        fi
+        ((${#notices[@]})) || { echo "No license for $name $version" >&2; exit 1; }
+        mkdir "$root/licenses/$name-$version"
+        cp "${notices[@]}" "$root/licenses/$name-$version/"
+    done
+
+tar -czf "target/omp-tools-linux-$arch.tar.gz" -C "$stage" omp-tools

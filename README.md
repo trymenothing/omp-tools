@@ -1,13 +1,27 @@
 # omp-tools
 
+[![CI](https://img.shields.io/github/actions/workflow/status/trymenothing/omp-tools/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/trymenothing/omp-tools/actions/workflows/ci.yml)
+[![License](https://img.shields.io/badge/license-MIT-2ea44f?style=flat-square)](LICENSE)
+
 A toolset for [Oh My Pi](https://github.com/can1357/oh-my-pi) on Linux.
 It adds persistent Python, line-based editing and peer tasks to stock OMP.
 Tested with OMP 19.7.0.
 
 ## Start
 
-Install OMP, Rust via rustup, a C compiler, Git and Python 3.10+.
-From the checkout root:
+Install [OMP](https://github.com/can1357/oh-my-pi/releases/tag/v19.7.0),
+Python 3.10+, Git and curl. Download the Linux **x64** or **arm64** archive
+from [Releases](https://github.com/trymenothing/omp-tools/releases).
+The archive includes the extension, launcher and statically linked engine.
+Keep the extracted directory together.
+
+```sh
+tar -xzf omp-tools-linux-x64.tar.gz
+omp-tools/bin/omp --cwd /path/to/project
+```
+
+To build from source instead, install Rust via rustup and a C compiler,
+then run from the checkout root:
 
 ```sh
 cargo build --release --locked
@@ -60,3 +74,20 @@ each commit, use `git config core.hooksPath .githooks`.
 
 For incompatible storage protocol changes, bump `--store-v2` in both the
 extension and the binary so mismatched versions stop before running a command.
+
+## Builds and releases
+
+CI runs `./check` and tests the unpacked archives with stock OMP on both
+architectures. Download snapshots from [Actions](https://github.com/trymenothing/omp-tools/actions/workflows/ci.yml)
+for 14 days after each push. Pushing a `vX.Y.Z` tag matching `Cargo.toml`
+creates a draft release with both archives and `SHA256SUMS`.
+
+To build the archive locally, install Bash, jq and the musl C toolchain
+(`musl-tools` on Ubuntu), then run:
+
+```sh
+rustup target add "$(uname -m)-unknown-linux-musl"
+./package
+```
+
+The archive lands in `target/` and includes third-party notices in `licenses/`.
